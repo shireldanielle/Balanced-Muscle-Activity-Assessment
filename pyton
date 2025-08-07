@@ -1,0 +1,629 @@
+import threading
+import time
+import serial
+import numpy as np
+import matplotlib.pyplot as plt
+plt.ion()
+import tkinter as tk
+from tkinter import messagebox
+from scipy.signal import butter, filtfilt, iirnotch, find_peaks
+import pandas as pd
+import winsound
+from tkinter import filedialog
+from tkinter import ttk
+
+# ===== Configuration =====
+PORT_LEFT     = 'COM4'
+PORT_RIGHT    = 'COM5'
+BAUD_RATE     = 9600
+DISCARD       = 300      # initial noisy samples to skip
+FS            = 1000.0   # sampling rate (Hz)
+RMS_WINDOW_MS = 50       # RMS window in milliseconds
+CHECK_INTERVAL_MS = 500  # check thresholds every 500 ms
+alert_label = None
+
+user_name = ""
+user_age = ""
+user_weight = ""
+user_height = ""
+
+first_time_90_L = None
+first_time_70_L = None
+first_time_90_R = None
+first_time_70_R = None
+
+# ===== Globals =====
+stop_flag       = False
+pause_flag      = False
+thread_acq      = None
+set_data        = []      # list to hold data for each set
+times           = []
+rawL, rawR      = [], []
+serL, serR      = None, None
+baseline_mf_L = baseline_mf_R = None
+thresh_90_L = thresh_70_L = thresh_90_R = thresh_70_R = None
+alert_90_L = alert_70_L = alert_90_R = alert_70_R = False
+# pre-declare widget variables so IDE sees them
+status_label = None
+baseline_label_L = None
+baseline_label_R = None
+plots_shown = False
+rest_start_time = None
+rest_label      = None
+prev_mf_L = None
+prev_mf_R = None
+
+# ===== Design filters =====
+nyq = FS/2
+b_hp, a_hp     = butter(4, 20/nyq, btype='high')          # high-pass @20 Hz
+b_notch,a_notch = iirnotch(50/nyq, Q=30)                  # notch @50 Hz
+b_bp, a_bp     = butter(4, [20/nyq, 450/nyq], btype='band') # band-pass 20–450 Hz
+
+# ===== Popup alert =====
+def popup_alert(title: str, msg: str, side: str):
+    def play_sound(num_beeps):
+        for _ in range(num_beeps):
+            winsound.Beep(1000, 200)
+            time.sleep(0.1)
+
+    if "70%" in msg:
+        color = "red"
+        threading.Thread(target=play_sound, args=(2,), daemon=True).start()
+    elif "90%" in msg:
+        color = "orange"
+        threading.Thread(target=play_sound, args=(1,), daemon=True).start()
+    else:
+        color = "black"
+
+    if side == "left":
+        alert_label_L.config(text=msg, fg=color)
+    else:
+        alert_label_R.config(text=msg, fg=color)
+# ===== Acquisition thread =====
+def acquire_loop():
+    start = time.time()
+    while not stop_flag:
+        try:
+            v_l = float(serL.readline().decode().strip())
+            v_r = float(serR.readline().decode().strip())
+        except:
+            continue
+        if pause_flag:
+            continue  # discard measurements during pause
+        t = time.time() - start
+        times.append(t)
+        rawL.append(v_l)
+        rawR.append(v_r)
+    serL.close()
+    serR.close()
+
+# ===== Button callbacks =====
+def start_acq():
+    global stop_flag, pause_flag, thread_acq, serL, serR, times, rawL, rawR, set_data
+    global alert_90_L, alert_70_L, alert_90_R, alert_70_R, plots_shown
+    global prev_mf_L, prev_mf_R
+    # reset all
+    plots_shown = False
+    stop_flag = False
+    pause_flag = False
+    set_data.clear()
+    times.clear();
+    rawL.clear();
+    rawR.clear()
+    alert_90_L = alert_70_L = alert_90_R = alert_70_R = False
+    prev_mf_L = None
+    prev_mf_R = None
+    # open serial
+    serL = serial.Serial(PORT_LEFT, BAUD_RATE, timeout=1)
+    serR = serial.Serial(PORT_RIGHT, BAUD_RATE, timeout=1)
+    for _ in range(DISCARD):
+        serL.readline(); serR.readline()
+    # start acquisition thread
+    thread_acq = threading.Thread(target=acquire_loop, daemon=True)
+    thread_acq.start()
+    status_label.config(text="Status: Running Set 1…", fg="green")
+    # schedule baseline after 10 seconds
+    root.after(10000, update_baseline_labels)
+
+def update_rest_timer():
+    global rest_label, pause_flag
+    if pause_flag and rest_start_time is not None:
+        elapsed = int(time.time() - rest_start_time)
+        mins = elapsed // 60
+        secs = elapsed % 60
+        rest_label.config(text=f"Rest: {mins:02d}:{secs:02d}")
+        root.after(1000, update_rest_timer)
+
+def pause_set():
+    global pause_flag, rest_start_time
+    global first_time_90_L, first_time_70_L, first_time_90_R, first_time_70_R
+
+    pause_flag = True
+    rest_start_time = time.time()
+    rest_label.config(text="Rest: 00:00")
+    root.after(1000, update_rest_timer)
+
+    set_data.append({
+        'times': times.copy(),
+        'rawL': rawL.copy(),
+        'rawR': rawR.copy(),
+        'first_time_90_L': first_time_90_L,
+        'first_time_70_L': first_time_70_L,
+        'first_time_90_R': first_time_90_R,
+        'first_time_70_R': first_time_70_R
+    })
+
+    # אפס את first_time
+    first_time_90_L = None
+    first_time_70_L = None
+    first_time_90_R = None
+    first_time_70_R = None
+
+    status_label.config(text=f"Status: Paused (Set {len(set_data)})", fg="orange")
+    times.clear(); rawL.clear(); rawR.clear()
+
+
+def continue_set():
+    global pause_flag, rest_start_time
+    pause_flag = False
+    next_set = len(set_data) + 1
+    rest_start_time = None  # מבטל את הטיימר
+    rest_label.config(text="Rest: 00:00")
+    status_label.config(text=f"Status: Running Set {next_set}…", fg="green")
+
+
+def stop_acq():
+    global stop_flag, plots_shown
+    if plots_shown:
+        return
+    # if currently recording, save last set
+    if not pause_flag and times:
+        set_data.append({
+            'times': times.copy(),
+            'rawL': rawL.copy(),
+            'rawR': rawR.copy(),
+            'first_time_90_L': first_time_90_L,
+            'first_time_70_L': first_time_70_L,
+            'first_time_90_R': first_time_90_R,
+            'first_time_70_R': first_time_70_R
+        })
+
+    stop_flag = True
+    status_label.config(text="Status: Stopping…", fg="orange")
+    if thread_acq:
+        thread_acq.join()
+    status_label.config(text="Status: Stopped", fg="red")
+    plot_sets()
+    plots_shown = True
+    generate_summary_table()
+
+
+# ===== Signal processing =====
+def process_signal(raw):
+    y = filtfilt(b_hp, a_hp, raw)
+    y = filtfilt(b_notch, a_notch, y)
+    y = filtfilt(b_bp,   a_bp,   y)
+    return y
+
+def median_freq(sig):
+    fftv = np.fft.rfft(sig)
+    psd  = np.abs(fftv)**2
+    freqs= np.fft.rfftfreq(len(sig),1/FS)
+    cum  = np.cumsum(psd)
+    idx  = np.searchsorted(cum, cum[-1]/2)
+    return freqs[idx] if idx < len(freqs) else np.nan
+
+def rms_envelope(sig):
+    win = int(FS * RMS_WINDOW_MS/1000)
+    win = max(win, 1)
+    sq = sig**2
+    kernel = np.ones(win)/win
+    return np.sqrt(np.convolve(sq, kernel, mode='same'))
+
+def calc_mf_baseline(signal: np.ndarray, t: np.ndarray, fs: float) -> float:
+    duration_sec = 10
+    n_samples   = int(duration_sec * fs)
+    segment     = signal[:n_samples]
+    min_dist = int(0.05 * fs)
+    peaks, _ = find_peaks(segment, distance=min_dist)
+    if len(peaks) == 0:
+        return median_freq(segment)
+    window = int(fs * 1.0)
+    half_w = window // 2
+    vals = []
+    for idx in peaks:
+        start = max(0, idx - half_w)
+        end   = min(len(signal), idx + half_w)
+        vals.append(median_freq(signal[start:end]))
+    return float(np.mean(vals))
+
+def update_baseline_labels():
+    global baseline_mf_L, baseline_mf_R, thresh_90_L, thresh_70_L, thresh_90_R, thresh_70_R
+    # choose data source: first set or current buffer
+    if set_data:
+        data = set_data[0]
+        t = np.array(data['times'])
+        rawL_data = np.array(data['rawL'])
+        rawR_data = np.array(data['rawR'])
+    else:
+        t = np.array(times)
+        rawL_data = np.array(rawL)
+        rawR_data = np.array(rawR)
+    fL = process_signal(rawL_data)
+    fR = process_signal(rawR_data)
+    baseline_mf_L = calc_mf_baseline(fL, t, FS)
+    baseline_mf_R = calc_mf_baseline(fR, t, FS)
+    thresh_90_L = 0.9 * baseline_mf_L
+    thresh_70_L = 0.7 * baseline_mf_L
+    thresh_90_R = 0.9 * baseline_mf_R
+    thresh_70_R = 0.7 * baseline_mf_R
+    baseline_label_L.config(text=f"Baseline MF (Left): {baseline_mf_L:.1f} Hz")
+    baseline_label_R.config(text=f"Baseline MF (Right): {baseline_mf_R:.1f} Hz")
+    # start threshold checks
+    root.after(CHECK_INTERVAL_MS, check_threshold)
+
+def check_threshold():
+    global alert_90_L, alert_70_L, alert_90_R, alert_70_R
+    global prev_mf_L, prev_mf_R
+    global first_time_90_L, first_time_70_L, first_time_90_R, first_time_70_R  # הוספה חשובה כאן
+    if stop_flag or baseline_mf_L is None:
+        return
+    window_len = int(FS * 1.0)
+
+    # --- Left hand ---
+    if len(rawL) >= window_len:
+        segL = process_signal(np.array(rawL)[-window_len:])
+        mf_nowL = median_freq(segL)
+        if prev_mf_L is None:
+            prev_mf_L = mf_nowL
+
+        # 90% crossing downward
+        if (prev_mf_L is not None
+                and prev_mf_L >= thresh_90_L
+                and mf_nowL < thresh_90_L
+                and not alert_90_L):
+            alert_90_L = True
+            popup_alert("Fatigue Warning", "Left hand MF dropped below 90% of baseline", side="left")
+            if first_time_90_L is None:
+                first_time_90_L = times[-1]
+
+        # 70% crossing downward
+        if (prev_mf_L is not None
+                and prev_mf_L >= thresh_70_L
+                and mf_nowL < thresh_70_L
+                and not alert_70_L):
+            alert_70_L = True
+            popup_alert("Fatigue Warning", "Left hand MF dropped below 70% of baseline", side="left")
+
+            if first_time_70_L is None:
+                first_time_70_L = times[-1]
+        prev_mf_L = mf_nowL
+
+    # --- Right hand ---
+    if len(rawR) >= window_len:
+        segR = process_signal(np.array(rawR)[-window_len:])
+        mf_nowR = median_freq(segR)
+        if prev_mf_R is None:
+            prev_mf_R = mf_nowR
+
+        if (prev_mf_R is not None
+                and prev_mf_R >= thresh_90_R
+                and mf_nowR < thresh_90_R
+                and not alert_90_R):
+            alert_90_R = True
+            popup_alert("Fatigue Warning", "Right hand MF dropped below 90% of baseline", side="right")
+            if first_time_90_R is None:
+                first_time_90_R = times[-1]
+
+        if (prev_mf_R is not None and prev_mf_R >= thresh_70_R and mf_nowR < thresh_70_R and not alert_70_R):
+                alert_70_R = True
+                popup_alert("Fatigue Warning", "Right hand MF dropped below 70% of baseline", side="right")
+
+                if first_time_70_R is None:
+                    first_time_70_R = times[-1]
+        prev_mf_R = mf_nowR
+
+    # schedule next check
+    root.after(CHECK_INTERVAL_MS, check_threshold)
+
+
+
+
+
+# ===== Plotting =====
+def plot_sets():
+    n_sets = len(set_data)
+    if n_sets == 0:
+        return
+
+    # --- 1) Filtered & RMS signals: 2 rows × n_sets columns ---
+    fig1, axes1 = plt.subplots(2, n_sets, figsize=(4 * n_sets, 6))
+    for i, data in enumerate(set_data):
+        t    = np.array(data['times'])
+        rL   = np.array(data['rawL'])
+        rR   = np.array(data['rawR'])
+        fL   = process_signal(rL)
+        fR   = process_signal(rR)
+        envL = rms_envelope(fL)
+        envR = rms_envelope(fR)
+
+        ax_sig = axes1[0, i] if n_sets > 1 else axes1[0]
+        ax_rms = axes1[1, i] if n_sets > 1 else axes1[1]
+
+        # Filtered EMG (both hands)
+        ax_sig.plot(t, fL, color='blue', label='Left Hand')
+        ax_sig.plot(t, fR, color='red',  label='Right Hand')
+        ax_sig.set_title(f"Set {i+1} – Filtered EMG")
+        if i == 0:
+            ax_sig.set_ylabel("Amplitude")
+        ax_sig.legend(loc='upper right')
+
+        # RMS envelope (both hands)
+        ax_rms.plot(t, envL, color='navy',    label='Left RMS')
+        ax_rms.plot(t, envR, color='darkred', label='Right RMS')
+        ax_rms.set_title(f"Set {i+1} – RMS Envelope")
+        if i == 0:
+            ax_rms.set_ylabel("RMS Amplitude")
+            ax_rms.set_xlabel("Time (s)")
+        ax_rms.legend(loc='upper right')
+
+    fig1.tight_layout()
+
+    # --- 2) Median‐Frequency comparison: 1 row × n_sets columns ---
+    fig2, axes2 = plt.subplots(1, n_sets, figsize=(4 * n_sets, 4))
+    for i, data in enumerate(set_data):
+        t  = np.array(data['times'])
+        rL = np.array(data['rawL'])
+        rR = np.array(data['rawR'])
+        fL = process_signal(rL)
+        fR = process_signal(rR)
+
+        # compute MF series for left and right
+        window = int(FS * 1.0)
+        step   = int(FS * 0.5)
+        mfL = [median_freq(fL[j:j+window]) for j in range(0, len(fL) - window, step)]
+        mfR = [median_freq(fR[j:j+window]) for j in range(0, len(fR) - window, step)]
+        mt  = [t[j + window // 2]           for j in range(0, len(fL) - window, step)]
+
+        ax_mf = axes2[i] if n_sets > 1 else axes2
+        # plot left & right MF
+        ax_mf.plot(mt, mfL, color='blue', label='Left MF')
+        ax_mf.plot(mt, mfR, color='red',  label='Right MF')
+        # baseline lines
+        ax_mf.axhline(thresh_90_L, color='blue', linestyle='--', label='Left 90% BL')
+        ax_mf.axhline(thresh_70_L, color='blue', linestyle=':',  label='Left 70% BL')
+        ax_mf.axhline(thresh_90_R, color='red',  linestyle='--', label='Right 90% BL')
+        ax_mf.axhline(thresh_70_R, color='red',  linestyle=':',  label='Right 70% BL')
+
+        ax_mf.set_title(f"Set {i+1} – Median Frequency")
+        if i == 0:
+            ax_mf.set_ylabel("Frequency (Hz)")
+        ax_mf.set_xlabel("Time (s)")
+        ax_mf.legend(loc='upper right')
+
+    fig2.tight_layout()
+    plt.show(block=False)
+
+# ===== Start Screen (User Info Form) =====
+def start_screen():
+    form = tk.Tk()
+    form.title("Welcome to EMG Trainer")
+    form.geometry("400x400")
+    form.configure(bg="#f0f4ff")
+
+    title = tk.Label(form, text="Welcome!", font=("Helvetica", 20, "bold"), bg="#f0f4ff")
+    title.pack(pady=20)
+
+    tk.Label(form, text="Full Name:", bg="#f0f4ff").pack()
+    entry_name = tk.Entry(form, width=30)
+    entry_name.pack(pady=5)
+
+    tk.Label(form, text="Age:", bg="#f0f4ff").pack()
+    entry_age = tk.Entry(form, width=10)
+    entry_age.pack(pady=5)
+
+    tk.Label(form, text="Weight (kg):", bg="#f0f4ff").pack()
+    entry_weight = tk.Entry(form, width=10)
+    entry_weight.pack(pady=5)
+
+    tk.Label(form, text="Height (cm):", bg="#f0f4ff").pack()
+    entry_height = tk.Entry(form, width=10)
+    entry_height.pack(pady=5)
+
+    def submit_info():
+        global user_name, user_age, user_weight, user_height
+        name = entry_name.get()
+        age = entry_age.get()
+        weight = entry_weight.get()
+        height = entry_height.get()
+        if not name or not age or not weight or not height:
+            messagebox.showwarning("Missing Data", "Please fill in all fields!")
+            return
+        user_name = name
+        user_age = age
+        user_weight = weight
+        user_height = height
+        form.destroy()  # close the form
+        build_main_gui()  # open main GUI
+
+    start_btn = tk.Button(form, text="Start Training", bg="#4CAF50", fg="white",
+                          font=("Helvetica", 12, "bold"), width=20, command=submit_info)
+    start_btn.pack(pady=20)
+
+    form.mainloop()
+
+from tkinter import filedialog
+from tkinter import ttk
+
+def generate_summary_table():
+    import datetime
+    current_date = datetime.datetime.now().strftime("%Y-%m-%d")
+
+    rows_rms = []
+    # ---- טבלה 1: כמו שהייתה ----
+    for i, data in enumerate(set_data):
+        rL = np.array(data['rawL'])
+        rR = np.array(data['rawR'])
+        fL = process_signal(rL)
+        fR = process_signal(rR)
+        envL = rms_envelope(fL)
+        envR = rms_envelope(fR)
+
+        rms_L_mean = np.mean(envL)
+        rms_R_mean = np.mean(envR)
+        diff_rms = abs(rms_L_mean - rms_R_mean)
+
+        row_rms = {
+            "Set": i + 1,
+            "RMS Left": f"{rms_L_mean:.2f}",
+            "RMS Right": f"{rms_R_mean:.2f}",
+            "RMS Diff": f"{diff_rms:.2f}"
+        }
+        rows_rms.append(row_rms)
+
+    df_rms = pd.DataFrame(rows_rms)
+
+    first_90_R = next((f"{d['first_time_90_R']:.1f} (Set {i + 1})" for i, d in enumerate(set_data) if
+                       d['first_time_90_R'] is not None), "---")
+    first_70_R = next((f"{d['first_time_70_R']:.1f} (Set {i + 1})" for i, d in enumerate(set_data) if
+                       d['first_time_70_R'] is not None), "---")
+    first_90_L = next((f"{d['first_time_90_L']:.1f} (Set {i + 1})" for i, d in enumerate(set_data) if
+                       d['first_time_90_L'] is not None), "---")
+    first_70_L = next((f"{d['first_time_70_L']:.1f} (Set {i + 1})" for i, d in enumerate(set_data) if
+                       d['first_time_70_L'] is not None), "---")
+
+    df_thresholds = pd.DataFrame({
+        "Side": ["Right", "Left"],
+        "90% (s)": [first_90_R, first_90_L],
+        "70% (s)": [first_70_R, first_70_L]
+    })
+
+    # === יצירת חלון GUI ===
+    table_window = tk.Toplevel(root)
+    table_window.title("Summary Tables")
+
+    info_label = tk.Label(table_window, text=f"Name: {user_name}    Age: {user_age}    Weight: {user_weight}kg    Height: {user_height}cm    Date: {current_date}",
+                          font=("Helvetica", 12), fg="black")
+    info_label.pack(pady=(10, 5))
+
+    # === טבלה 1 ===
+    label1 = tk.Label(table_window, text="RMS Summary", font=("Helvetica", 14, "bold"))
+    label1.pack()
+    style1 = ttk.Style()
+    style1.configure("Treeview.Heading", font=("Helvetica", 12, "bold"))
+    style1.configure("Treeview", font=("Helvetica", 11))
+    table1 = ttk.Treeview(table_window)
+    table1.pack(fill=tk.BOTH, expand=True)
+    table1["columns"] = list(df_rms.columns)
+    table1["show"] = "headings"
+    for col in df_rms.columns:
+        table1.heading(col, text=col)
+        table1.column(col, width=100)
+    for index, row in df_rms.iterrows():
+        table1.insert("", "end", values=list(row))
+
+    # === טבלה 2 ===
+    label2 = tk.Label(table_window, text="Threshold Summary", font=("Helvetica", 14, "bold"))
+    label2.pack(pady=(10, 0))
+    table2 = ttk.Treeview(table_window)
+    table2.pack(fill=tk.BOTH, expand=True)
+    table2["columns"] = list(df_thresholds.columns)
+    table2["show"] = "headings"
+    for col in df_thresholds.columns:
+        table2.heading(col, text=col)
+        table2.column(col, width=100)
+    for index, row in df_thresholds.iterrows():
+        table2.insert("", "end", values=list(row))
+
+    # === כפתור שמירה ===
+    def save_csv():
+        file_path = filedialog.asksaveasfilename(defaultextension=".csv",
+                                                 filetypes=[("CSV files", "*.csv")])
+        if file_path:
+            with open(file_path, 'w', encoding='utf-8-sig') as f:
+                f.write(f"Name: {user_name}\n")
+                f.write(f"Age: {user_age}\n")
+                f.write(f"Weight: {user_weight} kg\n")
+                f.write(f"Height: {user_height} cm\n")
+                f.write(f"Date: {current_date}\n\n")
+                f.write("Table 1: RMS Summary\n")
+                df_rms.to_csv(f, index=False)
+                f.write("\n\nTable 2: Threshold Summary\n")
+                df_thresholds.to_csv(f, index=False)
+
+            messagebox.showinfo("Saved", f"Summary saved to {file_path}")
+
+            print("\nUser Info")
+            print(f"Name: {user_name}")
+            print(f"Age: {user_age}")
+            print(f"Weight: {user_weight} kg")
+            print(f"Height: {user_height} cm")
+            print(f"Date: {current_date}")
+            print("\nTable 1: RMS Summary")
+            print(df_rms.to_string(index=False))
+            print("\nTable 2: Threshold Summary")
+            print(df_thresholds.to_string(index=False))
+
+    save_btn = tk.Button(table_window, text="Save to CSV", command=save_csv)
+    save_btn.pack(pady=10)
+
+
+def build_main_gui():
+    global root, status_label, baseline_label_L, baseline_label_R, rest_label
+    global alert_label_L, alert_label_R
+
+    root = tk.Tk()
+    root.title("EMG Fatigue & Balance – Sets")
+    root.geometry("500x600")
+
+    frame = tk.Frame(root, padx=10, pady=10)
+    frame.pack()
+
+    # === Buttons ===
+    btn_start = tk.Button(frame, text="START", bg="#4CAF50", fg="white",
+                          font=("Helvetica", 12, "bold"), width=10, command=start_acq)
+    btn_pause = tk.Button(frame, text="PAUSE", bg="#FFA500", fg="white",
+                          font=("Helvetica", 12, "bold"), width=10, command=pause_set)
+    btn_continue = tk.Button(frame, text="CONTINUE", bg="#1E90FF", fg="white",
+                             font=("Helvetica", 12, "bold"), width=10, command=continue_set)
+    btn_stop = tk.Button(frame, text="STOP", bg="#FF0000", fg="white",
+                         font=("Helvetica", 12, "bold"), width=10, command=stop_acq)
+
+    btn_start.grid(row=0, column=0, pady=5)
+    btn_pause.grid(row=1, column=0, pady=5)
+    btn_continue.grid(row=2, column=0, pady=5)
+    btn_stop.grid(row=3, column=0, pady=5)
+
+    # === Labels ===
+    status_label = tk.Label(frame, text="Status: Idle", fg="blue", font=("Helvetica", 12))
+    baseline_label_L = tk.Label(frame, text="Baseline (Left): --- Hz", fg="black", font=("Helvetica", 12))
+    baseline_label_R = tk.Label(frame, text="Baseline (Right): --- Hz", fg="black", font=("Helvetica", 12))
+    rest_label = tk.Label(frame, text="Rest: 00:00", fg="purple", font=("Helvetica", 12))
+
+    status_label.grid(row=4, column=0, pady=(10, 0))
+    baseline_label_L.grid(row=5, column=0)
+    baseline_label_R.grid(row=6, column=0)
+    rest_label.grid(row=7, column=0, pady=(5, 0))
+
+    # === Alerts frame (box around alerts) ===
+    alerts_frame = tk.Frame(frame, relief="solid", bd=2, padx=10, pady=10)
+    alerts_frame.grid(row=8, column=0, pady=(15, 0))
+
+    alert_title_L = tk.Label(alerts_frame, text="Fatigue alerts – Left hand:",
+                             fg="black", font=("Helvetica", 12, "bold"))
+    alert_label_L = tk.Label(alerts_frame, text="", fg="red", font=("Helvetica", 12))
+
+    alert_title_R = tk.Label(alerts_frame, text="Fatigue alerts – Right hand:",
+                             fg="black", font=("Helvetica", 12, "bold"))
+    alert_label_R = tk.Label(alerts_frame, text="", fg="red", font=("Helvetica", 12))
+
+    alert_title_L.pack(anchor="w")
+    alert_label_L.pack(anchor="w", pady=(0, 5))
+    alert_title_R.pack(anchor="w")
+    alert_label_R.pack(anchor="w")
+
+    root.mainloop()
+
+# ==== START from welcome screen ====
+start_screen()
+צ
